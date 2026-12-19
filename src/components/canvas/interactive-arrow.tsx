@@ -1,7 +1,7 @@
 'use client';
 
 import { ArrowData, Point } from '@/lib/types';
-import { MouseEvent, useRef } from 'react';
+import { MouseEvent, PointerEvent, useRef } from 'react';
 
 interface InteractiveArrowProps {
   arrow: ArrowData;
@@ -19,14 +19,15 @@ export default function InteractiveArrow({ arrow, zoom, onUpdate, onClick, isSel
   const latestProps = useRef({ arrow, zoom, onUpdate, onClick });
   latestProps.current = { arrow, zoom, onUpdate, onClick };
 
-  const handleHandleMouseDown = (e: MouseEvent, handle: 'start' | 'end') => {
+  const handleHandlePointerDown = (e: PointerEvent, handle: 'start' | 'end') => {
     e.stopPropagation();
     e.preventDefault();
+    if (!e.isPrimary) return;
 
     const dragStartPos = { x: e.clientX, y: e.clientY };
     const initialArrowPos = { start: { ...latestProps.current.arrow.start }, end: { ...latestProps.current.arrow.end } };
 
-    const handleMouseMove = (moveEvent: globalThis.MouseEvent) => {
+    const handlePointerMove = (moveEvent: globalThis.PointerEvent) => {
 
       const { zoom: currentZoom, onUpdate: currentOnUpdate, arrow: currentArrow } = latestProps.current;
 
@@ -44,13 +45,18 @@ export default function InteractiveArrow({ arrow, zoom, onUpdate, onClick, isSel
       });
     };
 
-    const handleMouseUp = () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
+    // pointercancel fires alongside pointerup — the OS can cancel a touch mid-drag
+    // (e.g. an incoming call/notification), and without it these listeners would
+    // never be cleaned up.
+    const handlePointerEnd = () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerEnd);
+      window.removeEventListener('pointercancel', handlePointerEnd);
     };
 
-    window.addEventListener('mousemove', handleMouseMove);
-    window.addEventListener('mouseup', handleMouseUp);
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerEnd);
+    window.addEventListener('pointercancel', handlePointerEnd);
   };
 
   const dx = arrow.end.x - arrow.start.x;
@@ -108,8 +114,8 @@ export default function InteractiveArrow({ arrow, zoom, onUpdate, onClick, isSel
             cy={arrow.start.y}
             r={HANDLE_CLICK_RADIUS / zoom}
             fill="transparent"
-            style={{ cursor: 'grab', pointerEvents: 'auto' }}
-            onMouseDown={(e) => handleHandleMouseDown(e, 'start')}
+            style={{ cursor: 'grab', pointerEvents: 'auto', touchAction: 'none' }}
+            onPointerDown={(e) => handleHandlePointerDown(e, 'start')}
             className="active:cursor-grabbing"
           />
 
@@ -127,8 +133,8 @@ export default function InteractiveArrow({ arrow, zoom, onUpdate, onClick, isSel
             cy={arrow.end.y}
             r={HANDLE_CLICK_RADIUS / zoom}
             fill="transparent"
-            style={{ cursor: 'grab', pointerEvents: 'auto' }}
-            onMouseDown={(e) => handleHandleMouseDown(e, 'end')}
+            style={{ cursor: 'grab', pointerEvents: 'auto', touchAction: 'none' }}
+            onPointerDown={(e) => handleHandlePointerDown(e, 'end')}
             className="active:cursor-grabbing"
           />
         </>

@@ -1,7 +1,7 @@
 
 "use client";
 
-import { useState, useRef, useEffect, useCallback, type MouseEvent, DragEvent, ChangeEvent } from 'react';
+import { useState, useRef, useEffect, useCallback, type MouseEvent, type PointerEvent, DragEvent, ChangeEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   CanvasItemData,
@@ -20,7 +20,7 @@ import CanvasItem from '@/components/canvas/canvas-item';
 import ContextMenu from '@/components/canvas/context-menu';
 import SettingsPopover from '@/components/canvas/settings-popover';
 import { useToast } from '@/hooks/use-toast';
-import { ChevronRight, Home, Cog, Loader2 } from 'lucide-react';
+import { ChevronRight, Home, Cog, Loader2, MousePointerClick } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import SelectionBox from '@/components/canvas/selection-box';
@@ -66,6 +66,11 @@ const ROOT_BOARD: Board = { id: 'root', name: 'Home' };
 
 const GRID_SIZE = 40;
 
+// Touch-only gesture tuning: long-press opens the context menu (no right-click
+// on touch), and a press that moves past this threshold is a drag, not a tap.
+const LONG_PRESS_MS = 500;
+const LONG_PRESS_MOVE_PX = 10;
+
 type HistoryState = {
   items: CanvasItemData[];
   arrows: ArrowData[];
@@ -101,6 +106,9 @@ export default function IsogridPage() {
   const [selectionBox, setSelectionBox] = useState<{ start: Point; end: Point; visible: boolean } | null>(null);
   const [selectedItemIds, setSelectedItemIds] = useState<string[]>([]);
   const [selectedArrowIds, setSelectedArrowIds] = useState<string[]>([]);
+  // Touch has no ctrl/cmd key, so there's no modifier-click to add to a
+  // selection — this toggle makes plain taps add/remove instead of replace.
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
 
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
@@ -122,6 +130,19 @@ export default function IsogridPage() {
   const lastPanPoint = useRef<Point>({ x: 0, y: 0 });
   const rightClickDragInfo = useRef<{ isDragging: boolean; itemId?: string }>({ isDragging: false });
   const importInputRef = useRef<HTMLInputElement>(null);
+
+  // Multi-touch gesture state: which pointers are currently down, and (once a
+  // second one lands) the pinch-zoom/two-finger-pan anchor established at that
+  // moment.
+  const activePointersRef = useRef<Map<number, Point>>(new Map());
+  const pinchStateRef = useRef<{ initialDistance: number; initialZoom: number; initialCanvasAnchor: Point } | null>(null);
+  // Long-press-to-open-context-menu state for taps starting on empty canvas
+  // (per-item long-press is handled inside CanvasItem itself).
+  const backdropLongPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const backdropLongPressFiredRef = useRef(false);
+  const backdropPointerDownPosRef = useRef<Point>({ x: 0, y: 0 });
+  const backdropLastPointerPosRef = useRef<Point>({ x: 0, y: 0 });
+
   const { toast } = useToast();
   const router = useRouter();
 
@@ -355,13 +376,42 @@ export default function IsogridPage() {
     });
   }, []);
 
-  const handleMouseDown = (e: MouseEvent<HTMLDivElement>) => {
+  const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
     if (contextMenu.show) setContextMenu({ ...contextMenu, show: false });
+
+    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (activePointersRef.current.size >= 2) {
+      // A second finger just landed (or a third...): this is a pinch/two-finger
+      // gesture now, not a single-finger pan/select/arrow-draw. Cancel those.
+      isPanning.current = false;
+      setSelectionBox(null);
+      if (backdropLongPressTimerRef.current) {
+        clearTimeout(backdropLongPressTimerRef.current);
+        backdropLongPressTimerRef.current = null;
+      }
+      if (activePointersRef.current.size === 2 && canvasRef.current) {
+        const rect = canvasRef.current.getBoundingClientRect();
+        const pts = Array.from(activePointersRef.current.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        const midRel = { x: (pts[0].x + pts[1].x) / 2 - rect.left, y: (pts[0].y + pts[1].y) / 2 - rect.top };
+        pinchStateRef.current = {
+          initialDistance: dist,
+          initialZoom: viewState.zoom,
+          initialCanvasAnchor: {
+            x: (midRel.x - viewState.pan.x) / viewState.zoom,
+            y: (midRel.y - viewState.pan.y) / viewState.zoom,
+          },
+        };
+      }
+      return;
+    }
+
     const target = e.target as HTMLElement;
     const isCanvasBackdropClick = target.dataset.isCanvasBackdrop === 'true';
 
     if (isCanvasBackdropClick) {
-      if (!e.ctrlKey && !e.metaKey) {
+      if (!e.ctrlKey && !e.metaKey && !multiSelectMode) {
         setSelectedItemIds([]);
         setSelectedArrowIds([]);
       }
@@ -387,6 +437,30 @@ export default function IsogridPage() {
       return;
     }
 
+    const isTouch = e.pointerType === 'touch';
+
+    if (isTouch && isCanvasBackdropClick) {
+      // No ctrl/cmd key exists on touch: a single-finger drag on empty canvas
+      // always pans (marquee-select-by-drag stays mouse-only, see below).
+      isPanning.current = true;
+      lastPanPoint.current = { x: e.clientX, y: e.clientY };
+
+      backdropLongPressFiredRef.current = false;
+      backdropPointerDownPosRef.current = { x: e.clientX, y: e.clientY };
+      backdropLastPointerPosRef.current = { x: e.clientX, y: e.clientY };
+      backdropLongPressTimerRef.current = setTimeout(() => {
+        const moved = Math.hypot(
+          backdropLastPointerPosRef.current.x - backdropPointerDownPosRef.current.x,
+          backdropLastPointerPosRef.current.y - backdropPointerDownPosRef.current.y
+        );
+        if (moved <= LONG_PRESS_MOVE_PX && activePointersRef.current.size < 2) {
+          backdropLongPressFiredRef.current = true;
+          isPanning.current = false;
+          setContextMenu({ x: backdropPointerDownPosRef.current.x, y: backdropPointerDownPosRef.current.y, show: true, itemId: undefined });
+        }
+      }, LONG_PRESS_MS);
+      return;
+    }
 
     if (e.button === 0 && !e.metaKey && !e.ctrlKey && isCanvasBackdropClick) {
       const startPoint = { x: e.clientX, y: e.clientY };
@@ -411,7 +485,37 @@ export default function IsogridPage() {
     }
   };
 
-  const handleMouseMove = (e: MouseEvent<HTMLDivElement>) => {
+  const handlePointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    if (activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+
+    if (activePointersRef.current.size >= 2 && pinchStateRef.current && canvasRef.current) {
+      const rect = canvasRef.current.getBoundingClientRect();
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const midRel = { x: (pts[0].x + pts[1].x) / 2 - rect.left, y: (pts[0].y + pts[1].y) / 2 - rect.top };
+      const { initialDistance, initialZoom, initialCanvasAnchor } = pinchStateRef.current;
+      const newZoom = Math.max(0.5, Math.min(3, initialZoom * (dist / initialDistance)));
+      setViewState({
+        zoom: newZoom,
+        pan: {
+          x: midRel.x - initialCanvasAnchor.x * newZoom,
+          y: midRel.y - initialCanvasAnchor.y * newZoom,
+        },
+      });
+      return;
+    }
+
+    backdropLastPointerPosRef.current = { x: e.clientX, y: e.clientY };
+    if (backdropLongPressTimerRef.current && Math.hypot(
+      e.clientX - backdropPointerDownPosRef.current.x,
+      e.clientY - backdropPointerDownPosRef.current.y
+    ) > LONG_PRESS_MOVE_PX) {
+      clearTimeout(backdropLongPressTimerRef.current);
+      backdropLongPressTimerRef.current = null;
+    }
+
     if (selectionBox?.visible) {
       setSelectionBox(sb => sb ? { ...sb, end: { x: e.clientX, y: e.clientY } } : null);
       return;
@@ -431,7 +535,16 @@ export default function IsogridPage() {
     }
   };
 
-  const handleMouseUp = (e: MouseEvent<HTMLDivElement>) => {
+  const handlePointerUp = (e: PointerEvent<HTMLDivElement>) => {
+    activePointersRef.current.delete(e.pointerId);
+    if (activePointersRef.current.size < 2) {
+      pinchStateRef.current = null;
+    }
+    if (backdropLongPressTimerRef.current) {
+      clearTimeout(backdropLongPressTimerRef.current);
+      backdropLongPressTimerRef.current = null;
+    }
+
     if (selectionBox?.visible) {
       const startCanvas = screenToCanvas(selectionBox.start);
       const endCanvas = screenToCanvas(selectionBox.end);
@@ -453,7 +566,7 @@ export default function IsogridPage() {
         );
       }).map(item => item.id);
 
-      if (e.ctrlKey || e.metaKey) {
+      if (e.ctrlKey || e.metaKey || multiSelectMode) {
         setSelectedItemIds(prevIds => {
           const newIds = new Set(prevIds);
           newlySelectedItems.forEach(id => {
@@ -474,6 +587,20 @@ export default function IsogridPage() {
     isPanning.current = false;
     e.currentTarget.style.cursor = 'grab';
 
+    rightClickDragInfo.current = { isDragging: false };
+  };
+
+  const handlePointerCancel = (e: PointerEvent<HTMLDivElement>) => {
+    activePointersRef.current.delete(e.pointerId);
+    if (activePointersRef.current.size < 2) {
+      pinchStateRef.current = null;
+    }
+    if (backdropLongPressTimerRef.current) {
+      clearTimeout(backdropLongPressTimerRef.current);
+      backdropLongPressTimerRef.current = null;
+    }
+    isPanning.current = false;
+    setSelectionBox(null);
     rightClickDragInfo.current = { isDragging: false };
   };
 
@@ -679,7 +806,7 @@ export default function IsogridPage() {
 
   const handleItemClick = (id: string, e: MouseEvent) => {
     e.stopPropagation();
-    if (e.ctrlKey || e.metaKey) {
+    if (e.ctrlKey || e.metaKey || multiSelectMode) {
       setSelectedItemIds(ids =>
         ids.includes(id) ? ids.filter(i => i !== id) : [...ids, id]
       );
@@ -693,7 +820,7 @@ export default function IsogridPage() {
 
   const handleArrowClick = (id: string, e: MouseEvent) => {
     e.stopPropagation();
-    if (e.ctrlKey || e.metaKey) {
+    if (e.ctrlKey || e.metaKey || multiSelectMode) {
       setSelectedArrowIds(ids =>
         ids.includes(id) ? ids.filter(i => i !== id) : [...ids, id]
       );
@@ -997,6 +1124,12 @@ export default function IsogridPage() {
   }
 
   const handleCanvasClick = (e: MouseEvent<HTMLDivElement>) => {
+    // A long-press on empty canvas already opened the context menu for this
+    // gesture; don't let the browser's synthesized tap-click immediately close it.
+    if (backdropLongPressFiredRef.current) {
+      backdropLongPressFiredRef.current = false;
+      return;
+    }
     if (contextMenu.show) {
       setContextMenu({ ...contextMenu, show: false });
     }
@@ -1033,11 +1166,12 @@ export default function IsogridPage() {
       />
       <div
         ref={canvasRef}
-        className="w-full flex-1"
-        style={{ cursor: getCursor() }}
-        onMouseDown={handleMouseDown}
-        onMouseMove={handleMouseMove}
-        onMouseUp={handleMouseUp}
+        className="w-full flex-1 isogrid-canvas"
+        style={{ cursor: getCursor(), touchAction: 'none' }}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
         onContextMenu={handleContextMenu}
         onClick={handleCanvasClick}
         onWheel={handleWheel}
@@ -1190,6 +1324,16 @@ export default function IsogridPage() {
             </div>
           ))}
         </div>
+
+        <Button
+          variant="ghost"
+          size="icon"
+          onClick={() => setMultiSelectMode(v => !v)}
+          title="Multi-select (for touch: tap adds/removes instead of replacing selection)"
+          className={cn(multiSelectMode && 'bg-primary text-primary-foreground')}
+        >
+          <MousePointerClick className="w-5 h-5" />
+        </Button>
 
         <Popover>
           <PopoverTrigger asChild>

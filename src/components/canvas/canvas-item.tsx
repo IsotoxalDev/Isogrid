@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, type FC, type MouseEvent, useState, useEffect, ChangeEvent } from 'react';
+import { useRef, type FC, type MouseEvent, type PointerEvent, useState, useEffect, ChangeEvent } from 'react';
 import { CanvasItemData, Point, TodoListItem, BoardSettings, TextAlign } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -62,6 +62,18 @@ const CanvasItem: FC<CanvasItemProps> = ({
   const itemStartPos = useRef<Point>({ x: 0, y: 0 });
   const resizeStartSize = useRef({ width: 0, height: 0 });
 
+  // Touch-only gesture detection: long-press opens the context menu (no
+  // right-click on touch), double-tap opens the editor (no native dblclick
+  // event fires for touch). Tracked per-item since each CanvasItem owns its
+  // own pointer lifecycle.
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressFiredRef = useRef(false);
+  const lastPointerPosRef = useRef<Point>({ x: 0, y: 0 });
+  const lastTapTimeRef = useRef(0);
+  const LONG_PRESS_MS = 500;
+  const MOVE_THRESHOLD_PX = 10;
+  const DOUBLE_TAP_MS = 300;
+
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const cardTitleRef = useRef<HTMLDivElement>(null);
@@ -98,21 +110,28 @@ const CanvasItem: FC<CanvasItemProps> = ({
 
   const snapValue = (value: number) => Math.round(value / gridSize) * gridSize;
 
-  const handleMouseDown = (e: MouseEvent) => {
+  const handlePointerDown = (e: PointerEvent) => {
     if ((e.target as HTMLElement).closest('.no-drag, [data-no-drag="true"]')) {
       return;
     }
 
     e.stopPropagation();
 
+    // A second finger landing mid-gesture shouldn't restart drag/long-press state.
+    if (!e.isPrimary) return;
+
     dragStartPos.current = { x: e.clientX, y: e.clientY };
+    lastPointerPosRef.current = { x: e.clientX, y: e.clientY };
     const isLeftClick = e.button === 0;
+    const isTouch = e.pointerType === 'touch';
 
     if (isLeftClick && !(e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       itemStartPos.current = item.position;
+      longPressFiredRef.current = false;
 
-      const handleMouseMove = (moveEvent: globalThis.MouseEvent) => {
+      const handlePointerMove = (moveEvent: globalThis.PointerEvent) => {
+        lastPointerPosRef.current = { x: moveEvent.clientX, y: moveEvent.clientY };
         const dx = (moveEvent.clientX - dragStartPos.current.x) / zoom;
         const dy = (moveEvent.clientY - dragStartPos.current.y) / zoom;
         let newX = itemStartPos.current.x + dx;
@@ -128,13 +147,56 @@ const CanvasItem: FC<CanvasItemProps> = ({
         });
       };
 
-      const handleMouseUp = () => {
-        window.removeEventListener('mousemove', handleMouseMove);
-        window.removeEventListener('mouseup', handleMouseUp);
+      // pointercancel fires alongside pointerup — the OS can cancel a touch
+      // gesture mid-drag, and without it these listeners would never clean up.
+      const handlePointerEnd = () => {
+        window.removeEventListener('pointermove', handlePointerMove);
+        window.removeEventListener('pointerup', handlePointerEnd);
+        window.removeEventListener('pointercancel', handlePointerEnd);
+        if (longPressTimerRef.current) {
+          clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
+
+        const moved = Math.hypot(
+          lastPointerPosRef.current.x - dragStartPos.current.x,
+          lastPointerPosRef.current.y - dragStartPos.current.y
+        );
+        if (isTouch && !longPressFiredRef.current && moved <= MOVE_THRESHOLD_PX) {
+          const now = Date.now();
+          if (now - lastTapTimeRef.current < DOUBLE_TAP_MS) {
+            lastTapTimeRef.current = 0;
+            onDoubleClick();
+          } else {
+            lastTapTimeRef.current = now;
+          }
+        }
       };
 
-      window.addEventListener('mousemove', handleMouseMove);
-      window.addEventListener('mouseup', handleMouseUp);
+      window.addEventListener('pointermove', handlePointerMove);
+      window.addEventListener('pointerup', handlePointerEnd);
+      window.addEventListener('pointercancel', handlePointerEnd);
+
+      if (isTouch) {
+        longPressTimerRef.current = setTimeout(() => {
+          const moved = Math.hypot(
+            lastPointerPosRef.current.x - dragStartPos.current.x,
+            lastPointerPosRef.current.y - dragStartPos.current.y
+          );
+          if (moved <= MOVE_THRESHOLD_PX) {
+            longPressFiredRef.current = true;
+            window.removeEventListener('pointermove', handlePointerMove);
+            window.removeEventListener('pointerup', handlePointerEnd);
+            window.removeEventListener('pointercancel', handlePointerEnd);
+            onContextMenu({
+              preventDefault: () => {},
+              stopPropagation: () => {},
+              clientX: dragStartPos.current.x,
+              clientY: dragStartPos.current.y,
+            } as unknown as MouseEvent);
+          }
+        }, LONG_PRESS_MS);
+      }
     }
   };
 
@@ -164,9 +226,11 @@ const CanvasItem: FC<CanvasItemProps> = ({
     onEditEnd();
   };
 
-  const handleResizeMouseDown = (e: MouseEvent, direction: string) => {
+  const handleResizePointerDown = (e: PointerEvent, direction: string) => {
     e.stopPropagation();
     e.preventDefault();
+
+    if (!e.isPrimary) return;
 
     dragStartPos.current = { x: e.clientX, y: e.clientY };
     resizeStartSize.current = {
@@ -178,7 +242,7 @@ const CanvasItem: FC<CanvasItemProps> = ({
     // Calculate aspect ratio at start of resize
     const aspectRatio = resizeStartSize.current.width / resizeStartSize.current.height;
 
-    const handleMouseMove = (moveEvent: globalThis.MouseEvent) => {
+    const handlePointerMove = (moveEvent: globalThis.PointerEvent) => {
       const dx = (moveEvent.clientX - dragStartPos.current.x) / zoom;
       const dy = (moveEvent.clientY - dragStartPos.current.y) / zoom;
       const snapEnabled = !!snapToGrid && !moveEvent.altKey;
@@ -300,13 +364,15 @@ const CanvasItem: FC<CanvasItemProps> = ({
       onUpdate({ id: item.id, ...newUpdate });
     };
 
-    const handleMouseUp = () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
+    const handlePointerEnd = () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerEnd);
+      window.removeEventListener('pointercancel', handlePointerEnd);
     };
 
-    window.addEventListener('mousemove', handleMouseMove);
-    window.addEventListener('mouseup', handleMouseUp);
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerEnd);
+    window.addEventListener('pointercancel', handlePointerEnd);
   }
 
   // --- Image Handling & Firebase Upload ---
@@ -723,6 +789,7 @@ const CanvasItem: FC<CanvasItemProps> = ({
         width: item.width,
         height: item.height,
         transformOrigin: 'top left',
+        touchAction: 'none',
       }}
       className={cn(
         'cursor-grab active:cursor-grabbing transition-shadow duration-200 rounded-lg',
@@ -730,8 +797,16 @@ const CanvasItem: FC<CanvasItemProps> = ({
         isDropTarget && 'ring-2 ring-primary ring-offset-2 ring-offset-background shadow-2xl',
         !isSelected && 'hover:shadow-xl'
       )}
-      onMouseDown={handleMouseDown}
-      onClick={onClick}
+      onPointerDown={handlePointerDown}
+      onClick={(e) => {
+        // A long-press on touch already opened the context menu for this
+        // gesture; don't also let the browser's synthesized tap-click select it.
+        if (longPressFiredRef.current) {
+          longPressFiredRef.current = false;
+          return;
+        }
+        onClick(e);
+      }}
       onDoubleClick={(e) => { e.stopPropagation(); onDoubleClick() }}
       onContextMenu={onContextMenu}
     >
@@ -749,14 +824,14 @@ const CanvasItem: FC<CanvasItemProps> = ({
 
       {isSelected && (
         <>
-          <div onMouseDown={(e) => handleResizeMouseDown(e, 'n')} className="absolute -top-1 left-1/2 -translate-x-1/2 h-2 w-full cursor-n-resize no-drag" />
-          <div onMouseDown={(e) => handleResizeMouseDown(e, 's')} className="absolute -bottom-1 left-1/2 -translate-x-1/2 h-2 w-full cursor-s-resize no-drag" />
-          <div onMouseDown={(e) => handleResizeMouseDown(e, 'w')} className="absolute -left-1 top-1/2 -translate-y-1/2 w-2 h-full cursor-w-resize no-drag" />
-          <div onMouseDown={(e) => handleResizeMouseDown(e, 'e')} className="absolute -right-1 top-1/2 -translate-y-1/2 w-2 h-full cursor-e-resize no-drag" />
-          <div onMouseDown={(e) => handleResizeMouseDown(e, 'nw')} className="absolute -top-1 -left-1 w-4 h-4 cursor-nw-resize no-drag rounded-full border-2 border-primary bg-background" />
-          <div onMouseDown={(e) => handleResizeMouseDown(e, 'ne')} className="absolute -top-1 -right-1 w-4 h-4 cursor-ne-resize no-drag rounded-full border-2 border-primary bg-background" />
-          <div onMouseDown={(e) => handleResizeMouseDown(e, 'sw')} className="absolute -bottom-1 -left-1 w-4 h-4 cursor-sw-resize no-drag rounded-full border-2 border-primary bg-background" />
-          <div onMouseDown={(e) => handleResizeMouseDown(e, 'se')} className="absolute -bottom-1 -right-1 w-4 h-4 cursor-se-resize no-drag rounded-full border-2 border-primary bg-background" />
+          <div onPointerDown={(e) => handleResizePointerDown(e, 'n')} style={{ touchAction: 'none' }} className="absolute -top-1 left-1/2 -translate-x-1/2 h-2 w-full cursor-n-resize no-drag" />
+          <div onPointerDown={(e) => handleResizePointerDown(e, 's')} style={{ touchAction: 'none' }} className="absolute -bottom-1 left-1/2 -translate-x-1/2 h-2 w-full cursor-s-resize no-drag" />
+          <div onPointerDown={(e) => handleResizePointerDown(e, 'w')} style={{ touchAction: 'none' }} className="absolute -left-1 top-1/2 -translate-y-1/2 w-2 h-full cursor-w-resize no-drag" />
+          <div onPointerDown={(e) => handleResizePointerDown(e, 'e')} style={{ touchAction: 'none' }} className="absolute -right-1 top-1/2 -translate-y-1/2 w-2 h-full cursor-e-resize no-drag" />
+          <div onPointerDown={(e) => handleResizePointerDown(e, 'nw')} style={{ touchAction: 'none' }} className="absolute -top-1 -left-1 w-4 h-4 cursor-nw-resize no-drag rounded-full border-2 border-primary bg-background" />
+          <div onPointerDown={(e) => handleResizePointerDown(e, 'ne')} style={{ touchAction: 'none' }} className="absolute -top-1 -right-1 w-4 h-4 cursor-ne-resize no-drag rounded-full border-2 border-primary bg-background" />
+          <div onPointerDown={(e) => handleResizePointerDown(e, 'sw')} style={{ touchAction: 'none' }} className="absolute -bottom-1 -left-1 w-4 h-4 cursor-sw-resize no-drag rounded-full border-2 border-primary bg-background" />
+          <div onPointerDown={(e) => handleResizePointerDown(e, 'se')} style={{ touchAction: 'none' }} className="absolute -bottom-1 -right-1 w-4 h-4 cursor-se-resize no-drag rounded-full border-2 border-primary bg-background" />
         </>
       )}
 

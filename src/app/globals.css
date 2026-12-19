@@ -66,3 +66,10 @@
     @apply bg-background text-foreground;
   }
 }
+
+/* Long-press on the canvas (to open the context menu) triggers iOS's
+   text-selection magnifier/callout unless both of these are disabled. */
+.isogrid-canvas {
+  -webkit-touch-callout: none;
+  user-select: none;
+}
