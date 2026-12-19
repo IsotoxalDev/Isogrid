@@ -278,6 +278,9 @@ export const deleteBoardItem = async (boardId: string, itemId: string): Promise<
     await deleteDoc(doc(db, "boards", boardId, "items", itemId));
 };
 
+// NOTE: no longer called when a board item is removed — deleting the doc made Undo
+// restore a board item pointing at a missing board ("Board not found"), orphaning
+// its contents. Kept for explicit, deliberate cleanup only.
 // Deletes only the boards/{id} doc itself, not its items/arrows subcollections —
 // used when a board item is removed from its parent so the boards collection
 // doesn't accumulate docs for boards nobody can navigate to anymore. Any items
