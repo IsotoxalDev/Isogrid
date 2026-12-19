@@ -232,7 +232,7 @@ export const subscribeToBoardDoc = (boardId: string, cb: (board: BoardDoc | null
 // actually changed since the last snapshot, so the first callback (added events for
 // every existing doc) doubles as the initial load, and every callback after that is
 // an incremental delta to merge into local state.
-export const subscribeToBoardItems = (boardId: string, cb: (changes: DocChange<CanvasItemData>[]) => void): Unsubscribe => {
+export const subscribeToBoardItems = (boardId: string, cb: (changes: DocChange<CanvasItemData>[]) => void, onError?: (err: Error) => void): Unsubscribe => {
     return onSnapshot(collection(db, "boards", boardId, "items"), (snapshot) => {
         const changes = snapshot.docChanges().map((change): DocChange<CanvasItemData> => {
             const { updatedAt, updatedBy, ...item } = change.doc.data() as CanvasItemData & { updatedAt?: Timestamp; updatedBy?: string };
@@ -246,10 +246,10 @@ export const subscribeToBoardItems = (boardId: string, cb: (changes: DocChange<C
             };
         });
         if (changes.length > 0) cb(changes);
-    });
+    }, onError);
 };
 
-export const subscribeToBoardArrows = (boardId: string, cb: (changes: DocChange<ArrowData>[]) => void): Unsubscribe => {
+export const subscribeToBoardArrows = (boardId: string, cb: (changes: DocChange<ArrowData>[]) => void, onError?: (err: Error) => void): Unsubscribe => {
     return onSnapshot(collection(db, "boards", boardId, "arrows"), (snapshot) => {
         const changes = snapshot.docChanges().map((change): DocChange<ArrowData> => {
             const { updatedAt, updatedBy, ...arrow } = change.doc.data() as ArrowData & { updatedAt?: Timestamp; updatedBy?: string };
@@ -263,7 +263,7 @@ export const subscribeToBoardArrows = (boardId: string, cb: (changes: DocChange<
             };
         });
         if (changes.length > 0) cb(changes);
-    });
+    }, onError);
 };
 
 export const setBoardItem = async (boardId: string, item: CanvasItemData, updatedBy: string): Promise<void> => {
