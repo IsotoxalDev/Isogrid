@@ -266,14 +266,28 @@ export default function BoardPage() {
   // finishes), where itemsRef/arrowsRef would still hold stale/empty data.
   const isBoardLoadedRef = useRef(false);
 
-  // Set whenever the USER mutates items/arrows (updateState, undo/redo) and
-  // cleared by flushSave. flushSave infers deletions by diffing "last saved" vs
-  // "current state"; if state is ever transiently empty/stale (listener reset,
-  // re-subscribe, race) that diff looks like "user deleted everything" and
-  // would wipe the board in Firestore. A large deletion is therefore only
-  // written when this flag says a real user edit happened.
-  const userMutatedRef = useRef(false);
-  const MASS_DELETE_MIN = 3;
+  // Ids the USER removed locally and that still need deleting from Firestore.
+  // flushSave deletes ONLY these. It never infers a delete from "was saved, now
+  // missing from state": any transient empty/stale state (listener reset,
+  // re-subscribe, race) would then look like "user deleted everything" and wipe
+  // the board. Snapshot-driven state changes never add to these sets.
+  const pendingDeleteItemsRef = useRef<Set<string>>(new Set());
+  const pendingDeleteArrowsRef = useRef<Set<string>>(new Set());
+
+  // Records which ids a user action removed (or restored, e.g. via Undo) by
+  // diffing the state before/after that action.
+  const trackLocalRemovals = (
+    prevItems: CanvasItemData[], nextItems: CanvasItemData[],
+    prevArrows: ArrowData[], nextArrows: ArrowData[],
+  ) => {
+    const track = (prev: { id: string }[], next: { id: string }[], pending: Set<string>) => {
+      const nextIds = new Set(next.map(x => x.id));
+      for (const { id } of prev) if (!nextIds.has(id)) pending.add(id);
+      for (const id of nextIds) pending.delete(id);
+    };
+    track(prevItems, nextItems, pendingDeleteItemsRef.current);
+    track(prevArrows, nextArrows, pendingDeleteArrowsRef.current);
+  };
 
   // Diffs the latest known items/arrows/settings against what's last known to be
   // saved and writes anything that changed. Used both by the debounced effect
@@ -288,24 +302,11 @@ export default function BoardPage() {
     const currentSettings = settingsRef.current;
 
     const currentItemIds = new Set(currentItems.map(i => i.id));
-    const currentArrowIds = new Set(currentArrows.map(a => a.id));
-
-    const itemsToDelete = Array.from(lastSavedItemsRef.current.keys()).filter(id => !currentItemIds.has(id));
-    const arrowsToDelete = Array.from(lastSavedArrowsRef.current.keys()).filter(id => !currentArrowIds.has(id));
-    const savedTotal = lastSavedItemsRef.current.size + lastSavedArrowsRef.current.size;
-    const deleteTotal = itemsToDelete.length + arrowsToDelete.length;
-    const isMassDelete = deleteTotal >= MASS_DELETE_MIN && deleteTotal * 2 >= savedTotal;
-    const blockDeletes = isMassDelete && !userMutatedRef.current;
-    if (blockDeletes) {
-      console.error(`Blocked suspicious mass delete of ${deleteTotal}/${savedTotal} docs on board ${targetBoardId} (no user edit)`);
-    }
-    userMutatedRef.current = false;
-
-    for (const oldId of itemsToDelete) {
-      if (!blockDeletes) {
-        lastSavedItemsRef.current.delete(oldId);
-        deleteBoardItem(targetBoardId, oldId).catch(err => console.error('Error deleting item:', err));
-      }
+    for (const id of Array.from(pendingDeleteItemsRef.current)) {
+      pendingDeleteItemsRef.current.delete(id);
+      if (currentItemIds.has(id)) continue; // restored before the flush
+      lastSavedItemsRef.current.delete(id);
+      deleteBoardItem(targetBoardId, id).catch(err => console.error('Error deleting item:', err));
     }
     for (const item of currentItems) {
       const hash = JSON.stringify(item);
@@ -315,11 +316,12 @@ export default function BoardPage() {
       }
     }
 
-    for (const oldId of arrowsToDelete) {
-      if (!blockDeletes) {
-        lastSavedArrowsRef.current.delete(oldId);
-        deleteBoardArrow(targetBoardId, oldId).catch(err => console.error('Error deleting arrow:', err));
-      }
+    const currentArrowIds = new Set(currentArrows.map(a => a.id));
+    for (const id of Array.from(pendingDeleteArrowsRef.current)) {
+      pendingDeleteArrowsRef.current.delete(id);
+      if (currentArrowIds.has(id)) continue;
+      lastSavedArrowsRef.current.delete(id);
+      deleteBoardArrow(targetBoardId, id).catch(err => console.error('Error deleting arrow:', err));
     }
     for (const arrow of currentArrows) {
       const hash = JSON.stringify(arrow);
@@ -349,6 +351,10 @@ export default function BoardPage() {
     setIsBoardLoading(true);
     setItems([]);
     setArrows([]);
+    itemsRef.current = [];
+    arrowsRef.current = [];
+    pendingDeleteItemsRef.current = new Set();
+    pendingDeleteArrowsRef.current = new Set();
     setUndoStack([]);
     setRedoStack([]);
     lastSavedItemsRef.current = new Map();
@@ -449,49 +455,63 @@ export default function BoardPage() {
           return true;
         };
 
+        // Applies a batch of remote changes to a list. Pure (no ref writes) so it
+        // is safe to call outside React's updater queue.
+        const applyChanges = <T extends { id: string }>(prev: T[], changes: DocChange<T>[]): T[] => {
+          const next = [...prev];
+          for (const change of changes) {
+            const idx = next.findIndex(x => x.id === change.id);
+            if (change.type === 'removed') {
+              if (idx !== -1) next.splice(idx, 1);
+            } else if (idx === -1) {
+              next.push(change.data);
+            } else {
+              next[idx] = change.data;
+            }
+          }
+          return next;
+        };
+
+        const onSyncError = (err: Error) => {
+          console.error('Realtime sync error:', err);
+          toast({ variant: 'destructive', title: 'Live sync interrupted', description: 'Reload the page before editing so nothing is overwritten.' });
+        };
+
+        // lastSaved is updated synchronously here (never inside a setState
+        // updater, which React may run later) so it always matches the state
+        // we set. A remote removal DROPS the id from lastSaved; it must never
+        // cause this client to send a delete of its own.
         unsubItems = subscribeToBoardItems(boardId, (changes) => {
-          setItems(prev => {
-            let next = prev;
-            let mutated = false;
-            for (const change of changes) {
-              if (!shouldApply(change)) continue;
-              if (!mutated) { next = [...prev]; mutated = true; }
-              const idx = next.findIndex(i => i.id === change.id);
-              if (change.type === 'removed') {
-                if (idx !== -1) next.splice(idx, 1);
-              } else if (idx === -1) {
-                next.push(change.data);
-              } else {
-                next[idx] = change.data;
-              }
+          const applicable = changes.filter(shouldApply);
+          if (applicable.length === 0) return;
+          for (const change of applicable) {
+            if (change.type === 'removed') {
+              lastSavedItemsRef.current.delete(change.id);
+              pendingDeleteItemsRef.current.delete(change.id);
+            } else {
               lastSavedItemsRef.current.set(change.id, JSON.stringify(change.data));
             }
-            if (mutated) itemsRef.current = next;
-            return mutated ? next : prev;
-          });
-        });
+          }
+          const next = applyChanges(itemsRef.current, applicable);
+          itemsRef.current = next;
+          setItems(next);
+        }, onSyncError);
 
         unsubArrows = subscribeToBoardArrows(boardId, (changes) => {
-          setArrows(prev => {
-            let next = prev;
-            let mutated = false;
-            for (const change of changes) {
-              if (!shouldApply(change)) continue;
-              if (!mutated) { next = [...prev]; mutated = true; }
-              const idx = next.findIndex(a => a.id === change.id);
-              if (change.type === 'removed') {
-                if (idx !== -1) next.splice(idx, 1);
-              } else if (idx === -1) {
-                next.push(change.data);
-              } else {
-                next[idx] = change.data;
-              }
+          const applicable = changes.filter(shouldApply);
+          if (applicable.length === 0) return;
+          for (const change of applicable) {
+            if (change.type === 'removed') {
+              lastSavedArrowsRef.current.delete(change.id);
+              pendingDeleteArrowsRef.current.delete(change.id);
+            } else {
               lastSavedArrowsRef.current.set(change.id, JSON.stringify(change.data));
             }
-            if (mutated) arrowsRef.current = next;
-            return mutated ? next : prev;
-          });
-        });
+          }
+          const next = applyChanges(arrowsRef.current, applicable);
+          arrowsRef.current = next;
+          setArrows(next);
+        }, onSyncError);
       } catch (error) {
         console.error('Error loading board:', error);
         if (!cancelled) {
@@ -537,7 +557,6 @@ export default function BoardPage() {
     newArrows: ArrowData[] | ((prev: ArrowData[]) => ArrowData[]),
     newSettings?: BoardSettings | ((prev: BoardSettings) => BoardSettings),
   ) => {
-    userMutatedRef.current = true;
     // Build from the refs (always the latest state), not the render-time
     // closure: a stale `items` would omit a collaborator's just-arrived item,
     // and flushSave would then delete that item from Firestore for everyone.
@@ -589,6 +608,7 @@ export default function BoardPage() {
       setRedoStack([]);
     }
 
+    trackLocalRemovals(latestItems, updatedItems, latestArrows, updatedArrows);
     itemsRef.current = updatedItems;
     arrowsRef.current = updatedArrows;
     setItems(updatedItems);
@@ -597,7 +617,6 @@ export default function BoardPage() {
   };
 
   const applyUndoBatch = useCallback((batch: UndoBatch, direction: 'before' | 'after') => {
-    userMutatedRef.current = true;
     const items = itemsRef.current;
     const arrows = arrowsRef.current;
     const now = Date.now();
@@ -628,6 +647,7 @@ export default function BoardPage() {
       }
     }
 
+    trackLocalRemovals(items, nextItems, arrows, nextArrows);
     if (itemsChanged) { itemsRef.current = nextItems; setItems(nextItems); }
     if (arrowsChanged) { arrowsRef.current = nextArrows; setArrows(nextArrows); }
     if (nextSettings !== settings) setSettings(nextSettings);
