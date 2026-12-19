@@ -46,7 +46,6 @@ import {
   deleteBoardItem,
   setBoardArrow,
   deleteBoardArrow,
-  deleteBoardDocOnly,
   getUserBoards,
   subscribeToBoardDoc,
   subscribeToBoardItems,
@@ -267,6 +266,15 @@ export default function BoardPage() {
   // finishes), where itemsRef/arrowsRef would still hold stale/empty data.
   const isBoardLoadedRef = useRef(false);
 
+  // Set whenever the USER mutates items/arrows (updateState, undo/redo) and
+  // cleared by flushSave. flushSave infers deletions by diffing "last saved" vs
+  // "current state"; if state is ever transiently empty/stale (listener reset,
+  // re-subscribe, race) that diff looks like "user deleted everything" and
+  // would wipe the board in Firestore. A large deletion is therefore only
+  // written when this flag says a real user edit happened.
+  const userMutatedRef = useRef(false);
+  const MASS_DELETE_MIN = 3;
+
   // Diffs the latest known items/arrows/settings against what's last known to be
   // saved and writes anything that changed. Used both by the debounced effect
   // below (the normal path) AND flushed synchronously from the load effect's
@@ -280,8 +288,21 @@ export default function BoardPage() {
     const currentSettings = settingsRef.current;
 
     const currentItemIds = new Set(currentItems.map(i => i.id));
-    for (const oldId of Array.from(lastSavedItemsRef.current.keys())) {
-      if (!currentItemIds.has(oldId)) {
+    const currentArrowIds = new Set(currentArrows.map(a => a.id));
+
+    const itemsToDelete = Array.from(lastSavedItemsRef.current.keys()).filter(id => !currentItemIds.has(id));
+    const arrowsToDelete = Array.from(lastSavedArrowsRef.current.keys()).filter(id => !currentArrowIds.has(id));
+    const savedTotal = lastSavedItemsRef.current.size + lastSavedArrowsRef.current.size;
+    const deleteTotal = itemsToDelete.length + arrowsToDelete.length;
+    const isMassDelete = deleteTotal >= MASS_DELETE_MIN && deleteTotal * 2 >= savedTotal;
+    const blockDeletes = isMassDelete && !userMutatedRef.current;
+    if (blockDeletes) {
+      console.error(`Blocked suspicious mass delete of ${deleteTotal}/${savedTotal} docs on board ${targetBoardId} (no user edit)`);
+    }
+    userMutatedRef.current = false;
+
+    for (const oldId of itemsToDelete) {
+      if (!blockDeletes) {
         lastSavedItemsRef.current.delete(oldId);
         deleteBoardItem(targetBoardId, oldId).catch(err => console.error('Error deleting item:', err));
       }
@@ -294,9 +315,8 @@ export default function BoardPage() {
       }
     }
 
-    const currentArrowIds = new Set(currentArrows.map(a => a.id));
-    for (const oldId of Array.from(lastSavedArrowsRef.current.keys())) {
-      if (!currentArrowIds.has(oldId)) {
+    for (const oldId of arrowsToDelete) {
+      if (!blockDeletes) {
         lastSavedArrowsRef.current.delete(oldId);
         deleteBoardArrow(targetBoardId, oldId).catch(err => console.error('Error deleting arrow:', err));
       }
@@ -446,6 +466,7 @@ export default function BoardPage() {
               }
               lastSavedItemsRef.current.set(change.id, JSON.stringify(change.data));
             }
+            if (mutated) itemsRef.current = next;
             return mutated ? next : prev;
           });
         });
@@ -467,6 +488,7 @@ export default function BoardPage() {
               }
               lastSavedArrowsRef.current.set(change.id, JSON.stringify(change.data));
             }
+            if (mutated) arrowsRef.current = next;
             return mutated ? next : prev;
           });
         });
@@ -515,12 +537,20 @@ export default function BoardPage() {
     newArrows: ArrowData[] | ((prev: ArrowData[]) => ArrowData[]),
     newSettings?: BoardSettings | ((prev: BoardSettings) => BoardSettings),
   ) => {
-    const updatedItems = typeof newItems === 'function' ? newItems(items) : newItems;
-    const updatedArrows = typeof newArrows === 'function' ? newArrows(arrows) : newArrows;
+    userMutatedRef.current = true;
+    // Build from the refs (always the latest state), not the render-time
+    // closure: a stale `items` would omit a collaborator's just-arrived item,
+    // and flushSave would then delete that item from Firestore for everyone.
+    // A caller passing the render-time `items`/`arrows` straight through means
+    // "unchanged", so it gets the latest value instead of the stale one.
+    const latestItems = itemsRef.current;
+    const latestArrows = arrowsRef.current;
+    const updatedItems = typeof newItems === 'function' ? newItems(latestItems) : newItems === items ? latestItems : newItems;
+    const updatedArrows = typeof newArrows === 'function' ? newArrows(latestArrows) : newArrows === arrows ? latestArrows : newArrows;
     const updatedSettings = newSettings ? (typeof newSettings === 'function' ? newSettings(settings) : newSettings) : settings;
 
     const batch: UndoBatch = [];
-    const oldItemsById = new Map(items.map(i => [i.id, i]));
+    const oldItemsById = new Map(latestItems.map(i => [i.id, i]));
     const newItemsById = new Map(updatedItems.map(i => [i.id, i]));
     for (const [id, oldItem] of oldItemsById) {
       if (!newItemsById.has(id)) batch.push({ kind: 'item', id, before: oldItem, after: null });
@@ -533,7 +563,7 @@ export default function BoardPage() {
       }
     }
 
-    const oldArrowsById = new Map(arrows.map(a => [a.id, a]));
+    const oldArrowsById = new Map(latestArrows.map(a => [a.id, a]));
     const newArrowsById = new Map(updatedArrows.map(a => [a.id, a]));
     for (const [id, oldArrow] of oldArrowsById) {
       if (!newArrowsById.has(id)) batch.push({ kind: 'arrow', id, before: oldArrow, after: null });
@@ -559,12 +589,17 @@ export default function BoardPage() {
       setRedoStack([]);
     }
 
+    itemsRef.current = updatedItems;
+    arrowsRef.current = updatedArrows;
     setItems(updatedItems);
     setArrows(updatedArrows);
     setSettings(updatedSettings);
   };
 
   const applyUndoBatch = useCallback((batch: UndoBatch, direction: 'before' | 'after') => {
+    userMutatedRef.current = true;
+    const items = itemsRef.current;
+    const arrows = arrowsRef.current;
     const now = Date.now();
     let nextItems = items;
     let itemsChanged = false;
@@ -593,8 +628,8 @@ export default function BoardPage() {
       }
     }
 
-    if (itemsChanged) setItems(nextItems);
-    if (arrowsChanged) setArrows(nextArrows);
+    if (itemsChanged) { itemsRef.current = nextItems; setItems(nextItems); }
+    if (arrowsChanged) { arrowsRef.current = nextArrows; setArrows(nextArrows); }
     if (nextSettings !== settings) setSettings(nextSettings);
   }, [items, arrows, settings]);
 
@@ -916,15 +951,13 @@ export default function BoardPage() {
 
   const deleteItem = (itemId: string) => {
     if (!requireEditAccess()) return;
-    const item = items.find(i => i.id === itemId);
+    // A removed board item's boards/{id} doc (and its contents) is deliberately
+    // left in Firestore so Undo can restore a working board; see deleteBoardDocOnly.
     updateState(
-      items.filter(item => item.id !== itemId),
-      arrows.filter(arrow => arrow.id !== itemId)
+      prevItems => prevItems.filter(item => item.id !== itemId),
+      prevArrows => prevArrows.filter(arrow => arrow.id !== itemId)
     );
     setContextMenu({ ...contextMenu, show: false });
-    if (item?.type === 'board') {
-      deleteBoardDocOnly(itemId).catch(err => console.error('Error deleting board doc:', err));
-    }
   }
 
   const handleMoveItem = async (targetBoardId: string) => {
@@ -942,8 +975,8 @@ export default function BoardPage() {
     }
 
     updateState(
-      items.filter(i => i.id !== itemId),
-      arrows
+      prev => prev.filter(i => i.id !== itemId),
+      prev => prev
     );
     setMoveDialog({ show: false, itemId: null });
 
@@ -1015,25 +1048,24 @@ export default function BoardPage() {
       setDeleteConfirmOpen(false);
       return;
     }
-    const deletedBoardItemIds = items.filter(i => selectedItemIds.includes(i.id) && i.type === 'board').map(i => i.id);
+    // Board docs are intentionally NOT deleted here (so Undo restores a working board).
     updateState(
-      items.filter(item => !selectedItemIds.includes(item.id)),
-      arrows.filter(arrow => !selectedArrowIds.includes(arrow.id))
+      prevItems => prevItems.filter(item => !selectedItemIds.includes(item.id)),
+      prevArrows => prevArrows.filter(arrow => !selectedArrowIds.includes(arrow.id))
     );
     const count = selectedItemIds.length + selectedArrowIds.length;
     setSelectedItemIds([]);
     setSelectedArrowIds([]);
     setDeleteConfirmOpen(false);
     toast({ title: `Deleted ${count} item${count > 1 ? 's' : ''}` });
-    deletedBoardItemIds.forEach(id => deleteBoardDocOnly(id).catch(err => console.error('Error deleting board doc:', err)));
   }, [items, arrows, selectedItemIds, selectedArrowIds, updateState, toast, canEdit]);
 
   const handleItemUpdate = (updatedItem: Partial<CanvasItemData> & { id: string }) => {
     if (!canEdit) return;
     const existing = items.find(item => item.id === updatedItem.id);
     updateState(
-      items.map(item => item.id === updatedItem.id ? { ...item, ...updatedItem } : item),
-      arrows
+      prev => prev.map(item => item.id === updatedItem.id ? { ...item, ...updatedItem } : item),
+      prev => prev
     );
     if (existing) throttledWriteItem({ ...existing, ...updatedItem });
   };
@@ -1041,11 +1073,11 @@ export default function BoardPage() {
   const handleItemsUpdate = (updates: (Partial<CanvasItemData> & { id: string })[]) => {
     if (!canEdit) return;
     updateState(
-      items.map(item => {
+      prev => prev.map(item => {
         const update = updates.find(u => u.id === item.id);
         return update ? { ...item, ...update } : item;
       }),
-      arrows
+      prev => prev
     );
     for (const item of items) {
       const update = updates.find(u => u.id === item.id);
@@ -1057,8 +1089,8 @@ export default function BoardPage() {
     if (!canEdit) return;
     const existing = arrows.find(arrow => arrow.id === updatedArrow.id);
     updateState(
-      items,
-      arrows.map(arrow => arrow.id === updatedArrow.id ? { ...arrow, ...updatedArrow } : arrow)
+      prev => prev,
+      prev => prev.map(arrow => arrow.id === updatedArrow.id ? { ...arrow, ...updatedArrow } : arrow)
     );
     if (existing) throttledWriteArrow({ ...existing, ...updatedArrow });
   }
@@ -1322,6 +1354,13 @@ export default function BoardPage() {
         const content = e.target?.result as string;
         const data = JSON.parse(content);
         if (Array.isArray(data.items) && Array.isArray(data.arrows)) {
+          const existingCount = itemsRef.current.length + arrowsRef.current.length;
+          if (existingCount > 0 && data.items.length + data.arrows.length === 0) {
+            throw new Error('This file is empty — importing it would erase everything on this board. Import cancelled.');
+          }
+          if (existingCount > 0 && !window.confirm(`Importing will REPLACE the ${existingCount} items and arrows currently on this board. This can't be undone from the server. Continue?`)) {
+            return;
+          }
           const newSettings = data.settings || INITIAL_SETTINGS;
           // Imports replace this board's own contents only — nested board items in
           // the imported JSON won't be independently navigable until they're
